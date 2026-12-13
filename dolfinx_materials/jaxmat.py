@@ -12,6 +12,7 @@ from dataclasses import fields
 
 import equinox as eqx
 import jax
+import jax.numpy as jnp
 import numpy as np
 from dolfinx.common import Timer
 from jaxmat.materials import MultiphysicsBehavior
@@ -158,7 +159,7 @@ class JAXMaterial(Material):
         self.material_properties = flatten_material_properties(self.behavior)
         self.batched_constitutive_update = eqx.filter_vmap(
             jax.jacfwd(self.constitutive_update, argnums=0, has_aux=True),
-            in_axes=(0, 0, None),
+            in_axes=(0, 0, 0, None),
             out_axes=(0, 0),
         )
         if jit:
@@ -167,15 +168,44 @@ class JAXMaterial(Material):
             )
         self._first_pass = True
 
-    def constitutive_update(self, gradients, state, dt):
-        # transform flattened gradient into correct jaxmat Tensor
-        tensor_grad = getattr(
-            self.data_manager.jaxmat_state, self.gradient_names[0]
-        ).__class__(array=gradients)
-        stress, new_state = self.behavior.constitutive_update(
-            tensor_grad, state, dt
+    def constitutive_update(self, gradients, state, external, dt):
+        # Split gradients and external varibales and transform them into the right objects for jaxmat
+        splits = np.cumsum(self.gradient_sizes)[:-1]
+        raw_inputs = dict(
+            zip(self.gradient_names, jnp.split(gradients, splits))
         )
-        return stress.array, new_state
+        raw_inputs.update(external)
+
+        inputs = {}
+        for name, values in raw_inputs.items():
+            template = getattr(state, name)
+            if isinstance(template, Tensor):
+                inputs[name] = type(template)(
+                    array=values.reshape(template.array.shape)
+                )
+            else:
+                inputs[name] = values.reshape(template.shape)
+
+        if isinstance(self.behavior, MultiphysicsBehavior):
+            fluxes, new_state = self.behavior.constitutive_update(
+                inputs, state, dt
+            )
+            flux_values = [getattr(fluxes, name) for name in self.flux_names]
+        else:  # SmallStrain or FiniteStrain
+            gradient = inputs[self.gradient_names[0]]
+            stress, new_state = self.behavior.constitutive_update(
+                gradient, state, dt
+            )
+            flux_values = [stress]
+
+        flat_fluxes = jnp.concatenate(
+            [
+                jnp.ravel(value.array if isinstance(value, Tensor) else value)
+                for value in flux_values
+            ]
+        )
+
+        return flat_fluxes, new_state
 
     @property
     def gradient_names(self):
@@ -275,7 +305,7 @@ class JAXMaterial(Material):
             timer_name = "jaxmat: Constitutive update"
         with Timer(timer_name):
             Ct_array, new_jx_state = self.batched_constitutive_update(
-                gradients, jx_state, dt
+                gradients, jx_state, self.data_manager.external, dt
             )
         with Timer("jaxmat: jaxmat to dolfinx conversion"):
             new_dx_state = jaxmat_to_dolfinx_state(new_jx_state)
