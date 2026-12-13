@@ -92,24 +92,31 @@ def jaxmat_to_dolfinx_state(jaxmat_state):
     return dolfinx_state
 
 
+#
+# def replace_elem(key_type, val):
+#     if issubclass(key_type, Tensor):
+#         return key_type(array=val)
+#     else:
+#         return val
+
+
 def replace_elem(key_type, val):
-    if issubclass(key_type, Tensor):
-        return key_type(array=val)
-    else:
-        return val
+    if isinstance(key_type, Tensor):
+        return type(key_type)(array=jnp.reshape(val, key_type.array.shape))
+    return jnp.reshape(val, jnp.shape(key_type))
 
 
 def _dolfinx_to_jaxmat_state(dolfinx_state, jaxmat_state):
     for key, val in dolfinx_state.items():
         if hasattr(jaxmat_state, key):
-            key_type = getattr(jaxmat_state, key).__class__
+            key_type = getattr(jaxmat_state, key)
             jaxmat_state = eqx.tree_at(
                 lambda state: getattr(state, key),
                 jaxmat_state,
                 replace_elem(key_type, val),
             )
         elif hasattr(jaxmat_state.internal, key):
-            key_type = getattr(jaxmat_state.internal, key).__class__
+            key_type = getattr(jaxmat_state.internal, key)
             jaxmat_state = eqx.tree_at(
                 lambda state: getattr(state.internal, key),
                 jaxmat_state,
@@ -302,6 +309,17 @@ class JAXMaterial(Material):
         self.data_manager.external[name] = (
             np.asarray(values).reshape(shape).copy()
         )
+
+    def get_default_internal_state(self):
+        internal = self._state_template.internal
+        if internal is None:
+            return {}
+        return {
+            name: np.asarray(
+                value.array if isinstance(value, Tensor) else value
+            )
+            for name, value in vars(internal).items()
+        }
 
     def set_data_manager(self, ngauss):
         # Setting the material data manager

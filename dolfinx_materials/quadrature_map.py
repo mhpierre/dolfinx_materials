@@ -1,17 +1,21 @@
-import ufl
 import basix
 import numpy as np
+import ufl
 from dolfinx import fem
+from dolfinx.common import Timer
+from mpi4py import MPI
+
+from .quadrature_function import (
+    QuadratureExpression,
+    create_quadrature_function,
+)
 from .utils import (
-    project,
-    create_quadrature_functionspace,
-    to_mat,
     _get_vals,
     _update_vals,
+    create_quadrature_functionspace,
+    project,
+    to_mat,
 )
-from dolfinx.common import Timer
-from .quadrature_function import create_quadrature_function, QuadratureExpression
-from mpi4py import MPI
 
 try:
     import jax
@@ -71,7 +75,9 @@ class QuadratureMap:
         else:
             self.num_cells = len(cells)
             self.cells = cells
-        self.dx = ufl.Measure("dx", domain=mesh, metadata={"quadrature_degree": deg})
+        self.dx = ufl.Measure(
+            "dx", domain=mesh, metadata={"quadrature_degree": deg}
+        )
         self.mesh_dim = self.mesh.geometry.dim
 
         self.degree = deg
@@ -107,18 +113,33 @@ class QuadratureMap:
         self.fluxes = {}
         for name, dim in self.material.fluxes.items():
             self.fluxes.update(
-                {name: create_quadrature_function(name, dim, self.mesh, self.degree)}
+                {
+                    name: create_quadrature_function(
+                        name, dim, self.mesh, self.degree
+                    )
+                }
             )
 
         self.internal_state_variables = {}
         for name, dim in self.material.internal_state_variables.items():
             self.internal_state_variables.update(
-                {name: create_quadrature_function(name, dim, self.mesh, self.degree)}
+                {
+                    name: create_quadrature_function(
+                        name, dim, self.mesh, self.degree
+                    )
+                }
             )
 
         self.external_state_variables = {}
 
         self.set_data_manager(self.cells)
+        get_defaults = getattr(
+            self.material, "get_default_internal_state", None
+        )
+        if get_defaults is not None:
+            for name, value in get_defaults().items():
+                field = self.internal_state_variables[name]
+                _get_vals(field)[self.dofs] = value
 
         Wrot = create_quadrature_functionspace(self.mesh, self.degree, (3, 3))
         self.rotation_func = fem.Function(Wrot)
@@ -164,7 +185,9 @@ class QuadratureMap:
                 values = np.asarray(mat_prop)
             else:
                 shape = mat_prop.ufl_shape
-                Vm = create_quadrature_functionspace(self.mesh, self.degree, shape)
+                Vm = create_quadrature_functionspace(
+                    self.mesh, self.degree, shape
+                )
                 mat_prop_fun = fem.Function(Vm, name=name)
                 self.eval_quadrature(mat_prop, mat_prop_fun)
                 values = mat_prop_fun.x.array
@@ -234,12 +257,20 @@ class QuadratureMap:
 
     @property
     def variables(self):
-        return {**self.gradients, **self.fluxes, **self.internal_state_variables}
+        return {
+            **self.gradients,
+            **self.fluxes,
+            **self.internal_state_variables,
+        }
 
     @property
     def quadrature_points(self):
-        basix_celltype = getattr(basix.CellType, self.mesh.topology.cell_type.name)
-        quadrature_points, weights = basix.make_quadrature(basix_celltype, self.degree)
+        basix_celltype = getattr(
+            basix.CellType, self.mesh.topology.cell_type.name
+        )
+        quadrature_points, weights = basix.make_quadrature(
+            basix_celltype, self.degree
+        )
         return quadrature_points
 
     def eval_quadrature(self, ufl_expr, fem_func):
@@ -266,7 +297,9 @@ class QuadratureMap:
         elif field_name in self.internal_state_variables:
             field = self.internal_state_variables[field_name]
         else:
-            raise ValueError("Can only initialize a flux or internal state variables.")
+            raise ValueError(
+                "Can only initialize a flux or internal state variables."
+            )
         # if a value is provided we update the field with it
         values = _get_vals(field)[self.dofs]
         if value is not None:
@@ -280,7 +313,8 @@ class QuadratureMap:
 
     def initialize_state(self):
         state_flux = {
-            key: _get_vals(field)[self.dofs] for key, field in self.fluxes.items()
+            key: _get_vals(field)[self.dofs]
+            for key, field in self.fluxes.items()
         }
         state_isv = {
             key: _get_vals(field)[self.dofs]
@@ -324,7 +358,9 @@ class QuadratureMap:
             assert not (np.any(np.isnan(Ct_vals)))
 
         if self.material.rotation_matrix is not None:
-            self.material.rotate_fluxes(flux_vals.ravel(), self.rotation_func.x.array)
+            self.material.rotate_fluxes(
+                flux_vals.ravel(), self.rotation_func.x.array
+            )
             self.material.rotate_tangent_operator(
                 Ct_vals.ravel(), self.rotation_func.x.array
             )
@@ -356,7 +392,9 @@ class QuadratureMap:
         final_state = self.material.get_final_state_dict()
         # print(final_state)
         for key in self.variables.keys():
-            if key not in self.gradients:  # update flux and isv but not gradients
+            if (
+                key not in self.gradients
+            ):  # update flux and isv but not gradients
                 _update_vals(self.variables[key], final_state[key], self.cells)
 
     def project_on(self, name, interp=None, entity_maps=None, fun=None):
