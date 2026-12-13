@@ -146,8 +146,9 @@ def flatten_material_properties(module):
 
 @eqx.filter_jit
 def dolfinx_to_jaxmat_state(dx_state, jx_state):
-    eqx.filter_vmap(_dolfinx_to_jaxmat_state, in_axes=0)(dx_state, jx_state)
-    return jx_state
+    return eqx.filter_vmap(_dolfinx_to_jaxmat_state, in_axes=0)(
+        dx_state, jx_state
+    )
 
 
 class JAXMaterial(Material):
@@ -159,7 +160,7 @@ class JAXMaterial(Material):
         self.material_properties = flatten_material_properties(self.behavior)
         self.batched_constitutive_update = eqx.filter_vmap(
             jax.jacfwd(self.constitutive_update, argnums=0, has_aux=True),
-            in_axes=(0, 0, 0, None),
+            in_axes=(0, 0, None),
             out_axes=(0, 0),
         )
         if jit:
@@ -168,14 +169,8 @@ class JAXMaterial(Material):
             )
         self._first_pass = True
 
-    def constitutive_update(self, gradients, state, external, dt):
-        # Split gradients and external varibales and transform them into the right objects for jaxmat
-        splits = np.cumsum(self.gradient_sizes)[:-1]
-        raw_inputs = dict(
-            zip(self.gradient_names, jnp.split(gradients, splits))
-        )
-        raw_inputs.update(external)
-
+    def constitutive_update(self, raw_inputs, state, dt):
+        # Transform inputs into the right objects for jaxmat
         inputs = {}
         for name, values in raw_inputs.items():
             template = getattr(state, name)
@@ -198,14 +193,23 @@ class JAXMaterial(Material):
             )
             flux_values = [stress]
 
-        flat_fluxes = jnp.concatenate(
-            [
-                jnp.ravel(value.array if isinstance(value, Tensor) else value)
-                for value in flux_values
-            ]
+        internal_dict = (
+            {
+                name: getattr(new_state.internal, name)
+                for name in self.internal_state_variable_names
+            }
+            if new_state.internal is not None
+            else {}
         )
 
-        return flat_fluxes, new_state
+        outputs = dict(zip(self.flux_names, flux_values))
+        outputs.update(internal_dict)
+        flat_outputs = {
+            name: jnp.ravel(value.array if isinstance(value, Tensor) else value)
+            for name, value in outputs.items()
+        }
+
+        return flat_outputs, new_state
 
     @property
     def gradient_names(self):
@@ -256,6 +260,26 @@ class JAXMaterial(Material):
         return dict(zip(self.flux_names, self.flux_sizes, strict=True))
 
     @property
+    def tangent_blocks(self):
+        if not isinstance(self.behavior, MultiphysicsBehavior):
+            tangent_inputs = self.gradients
+            tangent_outputs = self.fluxes
+
+        else:
+            external = {
+                name: get_shape(getattr(self._state_template, name))
+                for name in self.behavior.physics.external_names
+            }
+            tangent_inputs = {**self.gradients, **external}
+            tangent_outputs = {**self.fluxes, **self.internal_state_variables}
+
+        return {
+            (output, input_name): (nrows, ncols)
+            for output, nrows in tangent_outputs.items()
+            for input_name, ncols in tangent_inputs.items()
+        }
+
+    @property
     def internal_state_variables(self):
         return {
             key: get_shape(val)
@@ -303,14 +327,34 @@ class JAXMaterial(Material):
             self._first_pass = False
         else:
             timer_name = "jaxmat: Constitutive update"
+
+        # Make gradients and external state variables dict
+        cuts = np.cumsum(self.gradient_sizes)[:-1]
+        inputs = dict(
+            zip(self.gradient_names, np.split(gradients, cuts, axis=1))
+        )
+        inputs.update(self.data_manager.external)
+
         with Timer(timer_name):
-            Ct_array, new_jx_state = self.batched_constitutive_update(
-                gradients, jx_state, self.data_manager.external, dt
+            tg_blocks, new_jx_state = self.batched_constitutive_update(
+                inputs, jx_state, dt
             )
+            # Recover tangent operator from blocks
+            Ct_array = np.concatenate(
+                [
+                    np.asarray(tg_blocks[y][x]).reshape(len(gradients), ny * nx)
+                    for (y, x), (ny, nx) in self.tangent_blocks.items()
+                ],
+                axis=1,
+            )
+
         with Timer("jaxmat: jaxmat to dolfinx conversion"):
             new_dx_state = jaxmat_to_dolfinx_state(new_jx_state)
             self.data_manager.s1 = new_dx_state
-            stress = new_dx_state.get(self.flux_names[0])
+            # stress = new_dx_state.get(self.flux_names[0])
+            fluxes = _hcat_mixed(
+                [new_dx_state[name] for name in self.flux_names]
+            )
             isv = _hcat_mixed(
                 [
                     new_dx_state[key]
@@ -318,7 +362,7 @@ class JAXMaterial(Material):
                 ]
             )
         return (
-            stress,
+            fluxes,
             isv,
             Ct_array,
         )
