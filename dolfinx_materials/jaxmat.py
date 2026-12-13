@@ -32,12 +32,14 @@ def get_shape(val):
 
 class DataManager:
     def __init__(self, material, ngauss):
+        self.ngauss = ngauss
         num_gradients = sum([v for v in material.gradients.values()])
         num_fluxes = sum([v for v in material.fluxes.values()])
         self.K = np.zeros((num_fluxes, num_gradients))
         self.jaxmat_state = material.behavior.init_state(ngauss)
         self.s0 = {}
         self.s1 = {}
+        self.external = {}
 
     def update(self):
         self.s0 = self.s1
@@ -229,6 +231,23 @@ class JAXMaterial(Material):
             key: get_shape(val)
             for key, val in self._state_template.internal.__dict__.items()
         }
+
+    def initialize_external_state_variable(self, name, values):
+        self.update_external_state_variable(name, values)
+        self.set_initial_state_dict({name: self.data_manager.external[name]})
+
+    def update_external_state_variable(self, name, values):
+        physics = getattr(self.behavior, "physics", None)
+        if physics is None or name not in physics.external_names:
+            raise ValueError(
+                f"{name:!r} is not a declared external state variable"
+            )
+
+        size = get_shape(getattr(self._state_template, name))
+        shape = (self.data_manager.ngauss, size)
+        self.data_manager.external[name] = (
+            np.asarray(values).reshape(shape).copy()
+        )
 
     def set_data_manager(self, ngauss):
         # Setting the material data manager
