@@ -8,6 +8,8 @@ Interface to jaxmat behaviors.
 @Time    :   01/11/2025
 """
 
+from dataclasses import fields
+
 import equinox as eqx
 import jax
 import numpy as np
@@ -119,12 +121,18 @@ def as_jaxmat_tensor(tensor_type, array):
     return tensor_type(array=array)
 
 
-def eqx_to_flatdict(module):
+def flatten_material_properties(module):
     out = {}
 
     def _walk(x, prefix=""):
         if isinstance(x, eqx.Module):
-            for name, val in vars(x).items():
+            for field in fields(x):
+                # Removes static properties such as solver, adjoint, etc
+                if field.metadata.get("static", False):
+                    continue
+
+                name = field.name
+                val = getattr(x, name)
                 _walk(val, f"{prefix}.{name}" if prefix else name)
         else:
             out[prefix] = x
@@ -145,7 +153,7 @@ class JAXMaterial(Material):
     def __init__(self, behavior, jit=True):
         self.behavior = behavior
         self._state_template = behavior.init_state()
-        self.material_properties = eqx_to_flatdict(self.behavior)
+        self.material_properties = flatten_material_properties(self.behavior)
         self.batched_constitutive_update = eqx.filter_vmap(
             jax.jacfwd(self.constitutive_update, argnums=0, has_aux=True),
             in_axes=(0, 0, None),
