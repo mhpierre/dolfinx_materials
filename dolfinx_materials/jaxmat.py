@@ -8,13 +8,15 @@ Interface to jaxmat behaviors.
 @Time    :   01/11/2025
 """
 
-from dolfinx.common import Timer
-from dolfinx_materials.generic import Material
-import jax
 import equinox as eqx
+import jax
 import numpy as np
+from dolfinx.common import Timer
+from jaxmat.materials import MultiphysicsBehavior
+from jaxmat.materials.behavior import FiniteStrainBehavior, SmallStrainBehavior
 from jaxmat.tensors import Tensor
-from jaxmat.materials.behavior import SmallStrainBehavior, FiniteStrainBehavior
+
+from dolfinx_materials.generic import Material
 
 
 def get_shape(val):
@@ -142,6 +144,7 @@ class JAXMaterial(Material):
 
     def __init__(self, behavior, jit=True):
         self.behavior = behavior
+        self._state_template = behavior.init_state()
         self.material_properties = eqx_to_flatdict(self.behavior)
         self.batched_constitutive_update = eqx.filter_vmap(
             jax.jacfwd(self.constitutive_update, argnums=0, has_aux=True),
@@ -159,36 +162,64 @@ class JAXMaterial(Material):
         tensor_grad = getattr(
             self.data_manager.jaxmat_state, self.gradient_names[0]
         ).__class__(array=gradients)
-        stress, new_state = self.behavior.constitutive_update(tensor_grad, state, dt)
+        stress, new_state = self.behavior.constitutive_update(
+            tensor_grad, state, dt
+        )
         return stress.array, new_state
 
     @property
-    def gradients(self):
+    def gradient_names(self):
         if isinstance(self.behavior, SmallStrainBehavior):
-            return {"strain": 6}
+            return ["strain"]
         elif isinstance(self.behavior, FiniteStrainBehavior):
-            return {"F": 9}
+            return ["F"]
+        elif isinstance(self.behavior, MultiphysicsBehavior):
+            return list(self.behavior.physics.gradient_names)
         else:
             raise NotImplementedError(
-                "Only SmallStrainBehavior and FiniteStrainBehavior jaxmat behaviors are supported."
+                "Only SmallStrainBehavior, FiniteStrainBehavior and MultiphysicsBeavior jaxmat behaviors are supported."
             )
 
     @property
-    def fluxes(self):
+    def gradient_sizes(self):
+        return [
+            get_shape(getattr(self._state_template, name))
+            for name in self.gradient_names
+        ]
+
+    @property
+    def gradients(self):
+        return dict(zip(self.gradient_names, self.gradient_sizes, strict=True))
+
+    @property
+    def flux_names(self):
         if isinstance(self.behavior, SmallStrainBehavior):
-            return {"stress": 6}
+            return ["stress"]
         elif isinstance(self.behavior, FiniteStrainBehavior):
-            return {"PK1": 9}
+            return ["PK1"]
+        elif isinstance(self.behavior, MultiphysicsBehavior):
+            return list(self.behavior.physics.flux_names)
         else:
             raise NotImplementedError(
-                "Only SmallStrainBehavior and FiniteStrainBehavior jaxmat behaviors are supported."
+                "Only SmallStrainBehavior, FiniteStrainBehavior and MultiphysicsBeavior jaxmat behaviors are supported."
             )
+
+    @property
+    def flux_sizes(self):
+        return [
+            get_shape(getattr(self._state_template, name))
+            for name in self.flux_names
+        ]
+
+    @property
+    def fluxes(self):
+        return dict(zip(self.flux_names, self.flux_sizes, strict=True))
 
     @property
     def internal_state_variables(self):
         return {
             key: get_shape(val)
-            for key, val in self.behavior.init_state().internal.__dict__.items()
+            for key, val in self._state_template.internal.__dict__.items()
         }
 
     def set_data_manager(self, ngauss):
@@ -224,7 +255,10 @@ class JAXMaterial(Material):
             self.data_manager.s1 = new_dx_state
             stress = new_dx_state.get(self.flux_names[0])
             isv = _hcat_mixed(
-                [new_dx_state[key] for key in self.internal_state_variable_names]
+                [
+                    new_dx_state[key]
+                    for key in self.internal_state_variable_names
+                ]
             )
         return (
             stress,
