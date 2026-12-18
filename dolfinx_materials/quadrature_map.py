@@ -214,7 +214,8 @@ class QuadratureMap:
         )
         self.external_state_variables.update({name: state_var})
         state_var.eval(self.cells)
-        values = state_var.function.x.array
+        dofs = state_var.total_dofs[self.cells].ravel()
+        values = state_var.function.x.array[dofs]
         self.material.initialize_external_state_variable(name, values)
 
     def register_gradient(self, name, gradient):
@@ -244,7 +245,8 @@ class QuadratureMap:
         """Update material external state variables with dolfinx values."""
         for name, esv in self.external_state_variables.items():
             esv.eval(self.cells)
-            values = esv.function.x.array
+            dofs = esv.total_dofs[self.cells].ravel()
+            values = esv.function.x.array[dofs]
             self.material.update_external_state_variable(name, values)
 
     def update_material_rotation_matrix(self):
